@@ -23,6 +23,16 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;
 .top-nav button{background:rgba(255,255,255,0.15);color:white;border:1px solid rgba(255,255,255,0.3);
   padding:4px 12px;border-radius:14px;cursor:pointer;font-size:11px;font-weight:600}
 .top-nav button:hover{background:rgba(255,255,255,0.25)}
+/* Header adaptable: botones nunca se pisan ni salen de pantalla */
+.top-nav{flex-wrap:wrap;gap:8px 14px}
+.top-nav .user{flex-wrap:wrap;justify-content:flex-end;margin-left:auto;min-width:0}
+.top-nav .user button{white-space:nowrap;flex-shrink:0}
+@media (max-width:700px){
+  .top-nav{position:relative;padding:10px 12px}
+  .top-nav h1{font-size:15px;width:100%}
+  .top-nav .user{width:100%;margin-left:0;justify-content:flex-start;gap:6px}
+  .top-nav .user #userLabel{flex-basis:100%}
+}
 
 .container{max-width:1200px;margin:0 auto;padding:16px}
 
@@ -97,6 +107,17 @@ details[open] summary{margin-bottom:8px}
 .incl-row:last-child{border-bottom:none}
 .incl-row strong{color:var(--text2);display:inline-block;min-width:140px}
 
+/* Anecdotario (lo cargan los docentes desde el Asistente GEI) */
+.anec-item{padding:9px 12px;border-left:4px solid #c7d0d8;border-bottom:1px solid #f0f0f0;background:#fcfdfe}
+.anec-item:last-child{border-bottom:none}
+.anec-item.t-positivo{border-left-color:#2e7d4a}
+.anec-item.t-a_acompanar{border-left-color:#c9850a}
+.anec-item.t-aprendizaje{border-left-color:#1a6ba3}
+.anec-meta{font-size:11px;color:var(--text3);display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.anec-hecho{font-size:13px;margin:4px 0 2px;white-space:pre-wrap;word-wrap:break-word;color:var(--text)}
+.anec-extra{font-size:12px;color:var(--text2);margin-top:3px;white-space:pre-wrap;word-wrap:break-word}
+.anec-extra b{color:var(--pri)}
+
 /* Login */
 #loginOverlay{position:fixed;inset:0;background:rgba(74,101,114,0.98);
   display:flex;align-items:center;justify-content:center;z-index:200}
@@ -145,7 +166,7 @@ details[open] summary{margin-bottom:8px}
 
 <!-- Nav superior -->
 <nav class="top-nav" id="topNav" style="display:none">
-  <h1>👤 Vista Alumno 360°</h1>
+  <h1>👤 Vista Alumno 360° <span title="Versión del código publicado" style="font-size:10px;font-weight:700;background:rgba(0,0,0,.18);padding:2px 7px;border-radius:10px;margin-left:6px">v2026-12-11</span></h1>
   <div class="user">
     <span id="userLabel">—</span>
     <button onclick="volverPlataforma()" title="Volver al launcher" style="background:rgba(255,255,255,0.25)">🏠 Plataforma</button>
@@ -340,13 +361,15 @@ async function renderizarVista360(){
   const al = alumnoActual;
 
   // Cargar datos del alumno en paralelo
-  const [evalsRes, notasRes, evalABRes, llamRes, recoRes, inclRes] = await Promise.all([
+  const [evalsRes, notasRes, evalABRes, llamRes, recoRes, inclRes, anecRes] = await Promise.all([
     sb.from('evaluaciones').select('id, materia, grado, periodo, tipo, subtipo, descripcion, fecha, ano_escolar'),
     sb.from('notas').select('id, evaluacion_id, alumno_id, nota, ausente').eq('alumno_id', al.id),
     sb.from('evaluaciones_aprendizajes').select('evaluacion_id, aprendizaje_id'),
     sb.from('registros').select('*').eq('alumno_id', al.id).order('fecha', { ascending: false }),
     sb.from('reconocimientos').select('*').eq('alumno_id', al.id).order('fecha', { ascending: false }),
-    sb.from('seguimiento_inclusion').select('*').eq('alumno_id', al.id).order('fecha', { ascending: false })
+    sb.from('seguimiento_inclusion').select('*').eq('alumno_id', al.id).order('fecha', { ascending: false }),
+    // Anecdotario (Asistente GEI). La RLS decide qué anotaciones ve cada uno.
+    sb.from('anecdotario').select('id, fecha_hora, lugar, tipo, descripcion, interpretacion, accion, docente_nombre, updated_at').eq('alumno_id', al.id).order('fecha_hora', { ascending: false })
   ]);
 
   const evaluaciones = (evalsRes.data||[]).map(e => ({...e, aprendizaje_ids: []}));
@@ -365,6 +388,8 @@ async function renderizarVista360(){
   const llamados = llamRes.data || [];
   const reconocimientos = recoRes.data || [];
   const seguimientosInclusion = inclRes.data || [];
+  const anecdotas = anecRes.data || [];
+  const anecError = anecRes.error || null;
 
   // === Zona 0: Header ===
   const nivel = nivelInclusion(al);
@@ -533,6 +558,9 @@ async function renderizarVista360(){
   }
   html += `</div></div>`;
 
+  // === Zona 3b: Anecdotario (registro anecdótico cargado desde el Asistente GEI) ===
+  html += renderAnecdotario360(anecdotas, anecError);
+
   // === Zona 4: Inclusión (según permisos) ===
   if(nivel !== 'ninguno' && (al.tiene_cud || al.tiene_dai || al.tiene_ppi || al.adaptaciones_curriculares || al.observaciones_inclusion || seguimientosInclusion.length)){
     html += `<div class="section full-row">
@@ -615,6 +643,51 @@ async function renderizarVista360(){
   html += `</div>`;
   cont.innerHTML = html;
   window.scrollTo({top: 0, behavior:'smooth'});
+}
+
+// === Anecdotario ===
+const ANEC_TIPOS_360 = {
+  observacion: '👁 Observación',
+  positivo:    '🌱 Actitud positiva / virtud',
+  a_acompanar: '🤝 Conducta a acompañar',
+  aprendizaje: '📚 Aprendizaje',
+  otro:        '📝 Otro'
+};
+function anecFecha360(iso){
+  const d = new Date(iso);
+  if(isNaN(d.getTime())) return '—';
+  return d.toLocaleDateString('es-AR', { weekday:'short', day:'2-digit', month:'2-digit', year:'numeric' }) +
+         ' · ' + d.toLocaleTimeString('es-AR', { hour:'2-digit', minute:'2-digit', hour12:false }) + ' h';
+}
+function renderAnecdotario360(lista, err){
+  const cuenta = t => lista.filter(r => r.tipo === t).length;
+  let h = `<div class="section full-row">
+    <h3>📒 Anecdotario (${lista.length})${lista.length ? ` <span style="font-size:11px;font-weight:400;color:var(--text3);margin-left:8px">🌱 ${cuenta('positivo')} positivas · 🤝 ${cuenta('a_acompanar')} a acompañar</span>` : ''}</h3>
+    <div class="body" style="padding:${lista.length ? '0' : '14px 16px'}">`;
+  if(err){
+    const t = ((err.code || '') + ' ' + (err.message || '')).toLowerCase();
+    const falta = t.includes('42p01') || t.includes('pgrst205') || t.includes('does not exist') || t.includes('could not find the table');
+    h += `<p style="color:var(--text3);font-style:italic;font-size:12px">${falta ? 'El anecdotario todavía no está activado en la plataforma.' : 'No se pudo leer el anecdotario: ' + escH(err.message || '')}</p>`;
+  } else if(!lista.length){
+    h += `<p style="color:var(--text3);font-style:italic;font-size:12px">Sin anotaciones que puedas ver. Se cargan desde el Asistente Docente GEI → 📒 Anecdotario.</p>`;
+  } else {
+    lista.forEach(r => {
+      h += `<div class="anec-item t-${escH(r.tipo)}">
+        <div class="anec-meta">
+          <span class="chip">${ANEC_TIPOS_360[r.tipo] || ANEC_TIPOS_360.otro}</span>
+          <span>📅 ${anecFecha360(r.fecha_hora)}</span><span>·</span>
+          <span>📍 ${escH(r.lugar || '—')}</span><span>·</span>
+          <span>✍️ ${escH(r.docente_nombre || '—')}</span>
+          ${r.updated_at ? '<span>(editada)</span>' : ''}
+        </div>
+        <div class="anec-hecho">${escH(r.descripcion)}</div>
+        ${r.interpretacion ? `<div class="anec-extra"><b>💭 Interpretación:</b> ${escH(r.interpretacion)}</div>` : ''}
+        ${r.accion ? `<div class="anec-extra"><b>✅ Acción:</b> ${escH(r.accion)}</div>` : ''}
+      </div>`;
+    });
+  }
+  h += `</div></div>`;
+  return h;
 }
 
 // === Cálculos ===
