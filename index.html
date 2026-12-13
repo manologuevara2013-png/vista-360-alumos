@@ -166,7 +166,7 @@ details[open] summary{margin-bottom:8px}
 
 <!-- Nav superior -->
 <nav class="top-nav" id="topNav" style="display:none">
-  <h1>👤 Vista Alumno 360° <span title="Versión del código publicado" style="font-size:10px;font-weight:700;background:rgba(0,0,0,.18);padding:2px 7px;border-radius:10px;margin-left:6px">v2026-12-11</span></h1>
+  <h1>👤 Vista Alumno 360° <span title="Versión del código publicado" style="font-size:10px;font-weight:700;background:rgba(0,0,0,.18);padding:2px 7px;border-radius:10px;margin-left:6px">v2026-12-13</span></h1>
   <div class="user">
     <span id="userLabel">—</span>
     <button onclick="volverPlataforma()" title="Volver al launcher" style="background:rgba(255,255,255,0.25)">🏠 Plataforma</button>
@@ -361,10 +361,9 @@ async function renderizarVista360(){
   const al = alumnoActual;
 
   // Cargar datos del alumno en paralelo
-  const [evalsRes, notasRes, evalABRes, llamRes, recoRes, inclRes, anecRes] = await Promise.all([
-    sb.from('evaluaciones').select('id, materia, grado, periodo, tipo, subtipo, descripcion, fecha, ano_escolar'),
-    sb.from('notas').select('id, evaluacion_id, alumno_id, nota, ausente').eq('alumno_id', al.id),
-    sb.from('evaluaciones_aprendizajes').select('evaluacion_id, aprendizaje_id'),
+  const [N, llamRes, recoRes, inclRes, anecRes] = await Promise.all([
+    // Notas del Asistente GEI: paginadas, grado normalizado y cierres oficiales (v_cierres_periodo)
+    ngCargar({ alumnoId: al.id }),
     sb.from('registros').select('*').eq('alumno_id', al.id).order('fecha', { ascending: false }),
     sb.from('reconocimientos').select('*').eq('alumno_id', al.id).order('fecha', { ascending: false }),
     sb.from('seguimiento_inclusion').select('*').eq('alumno_id', al.id).order('fecha', { ascending: false }),
@@ -372,18 +371,7 @@ async function renderizarVista360(){
     sb.from('anecdotario').select('id, fecha_hora, lugar, tipo, descripcion, interpretacion, accion, docente_nombre, updated_at').eq('alumno_id', al.id).order('fecha_hora', { ascending: false })
   ]);
 
-  const evaluaciones = (evalsRes.data||[]).map(e => ({...e, aprendizaje_ids: []}));
-  const evMap = {};
-  evaluaciones.forEach(e => evMap[e.id] = e);
-  (evalABRes.data||[]).forEach(r => { if(evMap[r.evaluacion_id]) evMap[r.evaluacion_id].aprendizaje_ids.push(r.aprendizaje_id); });
-  // Armar notas por evaluación → ev.notas[alId]
-  evaluaciones.forEach(e => { e.notas = {}; e.ausentes = []; });
-  (notasRes.data||[]).forEach(n => {
-    const ev = evMap[n.evaluacion_id];
-    if(!ev) return;
-    if(n.ausente) ev.ausentes.push(n.alumno_id);
-    else if(n.nota !== null) ev.notas[n.alumno_id] = Number(n.nota);
-  });
+  const evaluaciones = N.evaluaciones;
 
   const llamados = llamRes.data || [];
   const reconocimientos = recoRes.data || [];
@@ -422,21 +410,19 @@ async function renderizarVista360(){
 
   // === Calcular promedios ===
   const matsG = materiasPorGrado[al.grado] || [];
-  const matNombres = [...new Set(matsG.map(m => m.nombre))];
+  // Materias del grado + cualquier materia donde el alumno tenga notas o cierre
+  const matNombres = [...new Set([...matsG.map(m => m.nombre), ...ngMateriasAlumno(N, al.id, al.grado)])];
   const promsMat = {};  // materia → {per: [p1,p2,p3], anual, enRiesgo}
   matNombres.forEach(mat => {
-    const perArr = PERIODOS.map(per => promedioAlumnoMatPer(al.id, mat, al.grado, per, evaluaciones));
-    const anual = (() => {
-      const vs = perArr.filter(v => v !== null);
-      return vs.length ? round2(vs.reduce((a,b)=>a+b,0)/vs.length) : null;
-    })();
+    const perArr = PERIODOS.map(per => ngPromPer(N, al.id, mat, al.grado, per));
+    const anual = ngAnual(N, al.id, mat, al.grado);   // igual que el GEI: promedio de 1° P, 2° P y Final
     promsMat[mat] = { per: perArr, anual };
   });
   const promedioGenPer = PERIODOS.map(per => {
-    const vs = matNombres.map(m => promedioAlumnoMatPer(al.id, m, al.grado, per, evaluaciones)).filter(v=>v!==null);
+    const vs = matNombres.map(m => ngPromPer(N, al.id, m, al.grado, per)).filter(v=>v!==null);
     return vs.length ? round2(vs.reduce((a,b)=>a+b,0)/vs.length) : null;
   });
-  const promedioAnual = (()=>{ const vs=promedioGenPer.filter(v=>v!==null); return vs.length ? round2(vs.reduce((a,b)=>a+b,0)/vs.length) : null; })();
+  const promedioAnual = ngProm(matNombres.map(m => promsMat[m].anual));
   const materiasEnRiesgo = matNombres.filter(m => promsMat[m].anual !== null && promsMat[m].anual < 7).length;
   const materiasAprob = matNombres.filter(m => promsMat[m].anual !== null && promsMat[m].anual >= 7).length;
 
@@ -475,44 +461,24 @@ async function renderizarVista360(){
   if(totalLlamados >= 10) html += `<div class="alerta critica">🚨 ${totalLlamados} llamados de atención acumulados — revisar seguimiento.</div>`;
   html += `</div></div>`;
 
-  // === Zona 2: Académico ===
+  // === Zona 2: Académico (mismas notas y cálculos que el Asistente GEI) ===
+  const nombreAB = id => (aprendizajesPorId[id] && aprendizajesPorId[id].nombre) || '(AB)';
+  const perDesglose = ["Segundo Período","Primer Período"].find(p => matNombres.some(m => Object.keys(ngDesgloseAB(N, al.id, m, al.grado, p)).length)) || "Primer Período";
+  const filasAB = matNombres.map(mat => {
+    const abList = Object.values(ngDesgloseAB(N, al.id, mat, al.grado, perDesglose, nombreAB));
+    if(!abList.length) return '';
+    abList.sort((a,b)=>(a.promedio??99)-(b.promedio??99));
+    return `<div style="margin:4px 0"><strong style="font-size:12px">${escH(mat)}:</strong> ` + abList.map(ab => {
+      const n = ab.promedio;
+      return `<span class="chip" title="${escH(ab.nombre)}: ${ab.notas.join(', ')}" style="background:${n>=7?'#d4edda':n>=6?'#fff3cd':'#f8d7da'};color:${n>=7?'#155724':n>=6?'#856404':'#721c24'}">${escH(ab.nombre.substring(0,24))}${ab.nombre.length>24?'…':''}: ${fmtN(n)}</span>`;
+    }).join(' ') + `</div>`;
+  }).join('');
   html += `<div class="section full-row">
     <h3>📚 Rendimiento académico por materia</h3>
     <div class="body">
-      <table>
-        <thead><tr><th>Materia</th>${PERIODOS.map(p=>`<th class="nota-cell">${escH(p.replace('Período','P').replace('Primer','1°').replace('Segundo','2°').replace('Calificación Final','Final'))}</th>`).join('')}<th class="nota-cell">Anual</th><th>Desglose AB</th></tr></thead>
-        <tbody>`;
-  matNombres.forEach(mat => {
-    const pm = promsMat[mat];
-    // Desglose por AB
-    const desglose = calcularDesgloseAB(al.id, mat, al.grado, periodoActual, evaluaciones);
-    const abList = Object.values(desglose);
-    let desgloseHtml = '';
-    if(abList.length){
-      // Ordenar por promedio ascendente para mostrar los más flojos primero
-      abList.sort((a,b)=>(a.promedio??99)-(b.promedio??99));
-      desgloseHtml = abList.map(ab => {
-        const n = ab.promedio;
-        const c = notaCls(n);
-        return `<span class="chip" title="${escH(ab.nombre)}: ${ab.notas.join(', ')}" style="background:${n>=7?'#d4edda':n>=6?'#fff3cd':'#f8d7da'};color:${n>=7?'#155724':n>=6?'#856404':'#721c24'}">${escH(ab.nombre.substring(0,20))}${ab.nombre.length>20?'…':''}: ${fmtN(n)}</span>`;
-      }).join(' ');
-    } else {
-      desgloseHtml = '<span style="color:var(--text3);font-style:italic;font-size:11px">Sin notas cargadas</span>';
-    }
-    html += `<tr>
-      <td><strong>${escH(mat)}</strong></td>
-      ${pm.per.map(n=>`<td class="nota-cell ${notaCls(n)}">${fmtN(n)}</td>`).join('')}
-      <td class="nota-cell ${notaCls(pm.anual)}" style="background:#f5f8fa">${fmtN(pm.anual)}</td>
-      <td style="font-size:11px">${desgloseHtml}</td>
-    </tr>`;
-  });
-  html += `<tr style="background:#eef2f6;font-weight:700">
-    <td>PROMEDIO GENERAL</td>
-    ${promedioGenPer.map(n=>`<td class="nota-cell ${notaCls(n)}">${fmtN(n)}</td>`).join('')}
-    <td class="nota-cell ${notaCls(promedioAnual)}" style="background:#dde6ee">${fmtN(promedioAnual)}</td>
-    <td></td>
-  </tr></tbody></table>
-      <p style="font-size:11px;color:var(--text3);margin-top:10px">💡 Pasá el mouse sobre un AB para ver sus notas. Chips rojos = AB que le cuesta al alumno.</p>
+      ${ngTablaAlumno(N, al.id, al.grado, matNombres)}
+      ${filasAB ? `<details style="margin-top:12px"><summary>🎯 Desglose por Aprendizaje Base — ${escH(perDesglose)}</summary><div style="margin-top:8px;font-size:11px">${filasAB}</div>
+      <p style="font-size:11px;color:var(--text3);margin-top:6px">💡 Pasá el mouse sobre un AB para ver sus notas. Chips rojos = AB que le cuesta al alumno.</p></details>` : ''}
     </div>
   </div>`;
 
@@ -726,6 +692,191 @@ function promedioAlumnoMatPer(alId, materia, grado, periodo, evaluaciones){
   const proms = Object.values(desg).map(ab => ab.promedio);
   if(!proms.length) return null;
   return round2(proms.reduce((a,b)=>a+b,0) / proms.length);
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// NOTAS DEL ASISTENTE DOCENTE GEI (v2026-12-13)
+// Lee y calcula las notas IGUAL que el GEI (v2027.4):
+//  · Lectura paginada: Supabase devuelve como máximo 1000 filas por pedido y
+//    corta sin avisar. Hay más de 1300 notas, así que se pide por páginas.
+//  · Grado normalizado: "7º grado" (Supabase) y "7°" (pantalla) son el mismo.
+//  · P1 / P2 / Intensificación = promedio de los promedios por Aprendizaje
+//    Base (Res. 4778/26). Las notas sin AB cuentan como un AB más.
+//  · Calificación Final y Acreditación = vista v_cierres_periodo (la misma
+//    fuente que usa el GEI). Estado también sale de ahí.
+//  · Anual = promedio de P1, P2 y Calificación Final (como el GEI).
+//  · No se filtra por docente: muchas notas se cargaron por SQL sin docente.
+// ════════════════════════════════════════════════════════════════════════════
+const NG_PERIODOS = ["Primer Período","Segundo Período","Calificación Final","Intensificación","Acreditación"];
+function ngGrado(g){ const m = String(g == null ? '' : g).match(/\d+/); return m ? m[0] : String(g || ''); }
+function ngR2(n){ return Math.round(n * 100) / 100; }
+function ngNum(v){ if(v === null || v === undefined || v === '') return null; const n = Number(v); return isNaN(n) ? null : n; }
+function ngProm(arr){ const v = arr.filter(x => x !== null && x !== undefined); return v.length ? ngR2(v.reduce((a,b) => a + b, 0) / v.length) : null; }
+
+async function ngLeerTodo(tabla, columnas, filtro, orden){
+  const PAG = 1000;
+  let desde = 0, acum = [];
+  for(;;){
+    let q = sb.from(tabla).select(columnas);
+    (orden || ['id']).forEach(c => { q = q.order(c, { ascending: true }); });
+    if(filtro) q = filtro(q);
+    const { data, error } = await q.range(desde, desde + PAG - 1);
+    if(error) throw error;
+    if(!data || !data.length) break;
+    acum = acum.concat(data);
+    desde += data.length;
+    if(desde > 500000) break;
+  }
+  return acum;
+}
+
+// opts.alumnoId: si viene, trae sólo las notas y cierres de ese alumno.
+async function ngCargar(opts){
+  opts = opts || {};
+  const N = { evaluaciones: [], notas: [], evalAp: [], cierresLista: [], idx: {}, cierres: {}, errores: [], errorCierres: null };
+  const fAl = opts.alumnoId ? (q => q.eq('alumno_id', opts.alumnoId)) : null;
+  const err = (t) => (e) => { N.errores.push(t + ': ' + (e && e.message ? e.message : e)); return []; };
+  const [evs, notas, evAp, cierres] = await Promise.all([
+    ngLeerTodo('evaluaciones', 'id, materia, grado, periodo, tipo, subtipo, descripcion, fecha, ano_escolar, docente_email, created_at', null, ['id']).catch(err('evaluaciones')),
+    ngLeerTodo('notas', 'id, evaluacion_id, alumno_id, nota, ausente, docente_email, created_at', fAl, ['id']).catch(err('notas')),
+    ngLeerTodo('evaluaciones_aprendizajes', 'evaluacion_id, aprendizaje_id', null, ['evaluacion_id','aprendizaje_id']).catch(err('evaluaciones_aprendizajes')),
+    ngLeerTodo('v_cierres_periodo', 'alumno_id, materia, grado, ano_escolar, p1, p2, intensificacion, calificacion_final, acreditacion, estado', fAl, ['alumno_id','materia','grado'])
+      .catch(e => { N.errorCierres = e; return []; })
+  ]);
+  const byId = {};
+  N.evaluaciones = evs.map(e => {
+    const ev = Object.assign({}, e, { gk: ngGrado(e.grado), notas: {}, ausentes: [], aprendizaje_ids: [] });
+    byId[ev.id] = ev;
+    const k = ev.materia + '|' + ev.gk + '|' + ev.periodo;
+    (N.idx[k] = N.idx[k] || []).push(ev);
+    return ev;
+  });
+  evAp.forEach(r => { const ev = byId[r.evaluacion_id]; if(ev) ev.aprendizaje_ids.push(r.aprendizaje_id); });
+  notas.forEach(n => {
+    const ev = byId[n.evaluacion_id];
+    if(!ev) return;
+    if(n.ausente) ev.ausentes.push(n.alumno_id);
+    else if(n.nota !== null && n.nota !== undefined) ev.notas[n.alumno_id] = Number(n.nota);
+  });
+  N.notas = notas;
+  N.evalAp = evAp;
+  N.cierresLista = cierres;
+  cierres.forEach(c => {
+    const k = c.alumno_id + '|' + c.materia + '|' + ngGrado(c.grado);
+    const prev = N.cierres[k];
+    if(!prev || String(c.ano_escolar || '') >= String(prev.ano_escolar || '')) N.cierres[k] = c;
+  });
+  return N;
+}
+
+function ngEvals(N, materia, grado, periodo){ return N.idx[materia + '|' + ngGrado(grado) + '|' + periodo] || []; }
+function ngCierre(N, alId, materia, grado){ return N.cierres[alId + '|' + materia + '|' + ngGrado(grado)] || null; }
+
+// { abId: { nombre, notas:[], promedio } } — nombreAB(abId) opcional
+function ngDesgloseAB(N, alId, materia, grado, periodo, nombreAB){
+  const porAB = {};
+  ngEvals(N, materia, grado, periodo).forEach(e => {
+    const n = ngNum(e.notas[alId]);
+    if(n === null) return;
+    const ids = e.aprendizaje_ids.length ? e.aprendizaje_ids : ['__sin_ab__'];
+    ids.forEach(id => {
+      if(!porAB[id]) porAB[id] = { nombre: id === '__sin_ab__' ? '(Sin AB)' : ((nombreAB && nombreAB(id)) || '(AB)'), notas: [], promedio: null };
+      porAB[id].notas.push(n);
+    });
+  });
+  Object.values(porAB).forEach(ab => { ab.promedio = ngProm(ab.notas); });
+  return porAB;
+}
+
+function ngPromPer(N, alId, materia, grado, periodo){
+  if(periodo === 'Calificación Final'){ const c = ngCierre(N, alId, materia, grado); return c ? ngNum(c.calificacion_final) : null; }
+  if(periodo === 'Acreditación'){ const c = ngCierre(N, alId, materia, grado); return c ? ngNum(c.acreditacion) : null; }
+  return ngProm(Object.values(ngDesgloseAB(N, alId, materia, grado, periodo)).map(ab => ab.promedio));
+}
+function ngAnual(N, alId, materia, grado){
+  return ngProm(["Primer Período","Segundo Período","Calificación Final"].map(p => ngPromPer(N, alId, materia, grado, p)));
+}
+function ngEstado(N, alId, materia, grado){ const c = ngCierre(N, alId, materia, grado); return c && c.estado ? String(c.estado) : ''; }
+
+// Evaluaciones de una materia-grado donde el alumno tiene nota o ausente, ordenadas
+function ngNotasAlumno(N, alId, materia, grado){
+  const gk = ngGrado(grado);
+  return N.evaluaciones
+    .filter(e => e.materia === materia && e.gk === gk && (e.notas[alId] !== undefined || e.ausentes.includes(alId)))
+    .sort((a,b) => {
+      const pa = NG_PERIODOS.indexOf(a.periodo), pb = NG_PERIODOS.indexOf(b.periodo);
+      if(pa !== pb) return (pa < 0 ? 99 : pa) - (pb < 0 ? 99 : pb);
+      return String(a.fecha || '').localeCompare(String(b.fecha || ''));
+    });
+}
+// Materias con datos del alumno en ese grado (notas o cierres)
+function ngMateriasAlumno(N, alId, grado){
+  const gk = ngGrado(grado), s = new Set();
+  N.evaluaciones.forEach(e => { if(e.gk === gk && (e.notas[alId] !== undefined || e.ausentes.includes(alId))) s.add(e.materia); });
+  N.cierresLista.forEach(c => { if(c.alumno_id === alId && ngGrado(c.grado) === gk) s.add(c.materia); });
+  return [...s].sort((a,b) => a.localeCompare(b, 'es'));
+}
+
+// ── Pantalla: helpers visuales (estilos en línea para no depender de cada app) ──
+function ngEsc(t){ return String(t == null ? '' : t).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]); }
+function ngFmt(n){ return n === null || n === undefined || isNaN(n) ? '—' : ngR2(n).toFixed(2); }
+function ngColor(n){
+  if(n === null || n === undefined || isNaN(n)) return 'background:#f1f3f5;color:#8a96a0';
+  if(n >= 7) return 'background:#d4edda;color:#155724';
+  if(n >= 6) return 'background:#fff3cd;color:#856404';
+  return 'background:#f8d7da;color:#721c24';
+}
+function ngBadge(n){ return `<span style="display:inline-block;min-width:38px;text-align:center;padding:2px 6px;border-radius:6px;font-weight:700;font-size:12px;${ngColor(n)}">${ngFmt(n)}</span>`; }
+function ngEtiqueta(e){
+  let t = String(e.descripcion || e.subtipo || e.tipo || 'Evaluación');
+  return t.replace(/\s*\(planilla DGE\)\s*$/i, '').replace(/\s*·\s*instancia individual/i, ' (ind.)');
+}
+function ngChipsNotas(N, alId, materia, grado){
+  const evs = ngNotasAlumno(N, alId, materia, grado);
+  if(!evs.length) return '<span style="color:#8a96a0;font-style:italic;font-size:11px">Sin notas cargadas</span>';
+  const corto = p => String(p).replace('Primer Período','P1').replace('Segundo Período','P2').replace('Calificación Final','CF').replace('Intensificación','Int.').replace('Acreditación','Acr.');
+  return evs.map(e => {
+    const aus = e.ausentes.includes(alId);
+    const v = aus ? null : ngNum(e.notas[alId]);
+    const tit = ngEtiqueta(e) + ' · ' + e.periodo + (e.fecha ? ' · ' + e.fecha : '');
+    return `<span title="${ngEsc(tit)}" style="display:inline-block;margin:1px 2px;padding:1px 6px;border-radius:6px;font-size:11px;${aus ? 'background:#e9ecef;color:#495057' : ngColor(v)}"><b style="opacity:.6;font-weight:600">${corto(e.periodo)}</b> ${aus ? 'A' : ngFmt(v)}</span>`;
+  }).join('');
+}
+function ngAvisoErrores(N){
+  let h = '';
+  if(N.errores.length) h += `<div style="background:#fdecea;border-left:4px solid #a34434;padding:8px 12px;border-radius:4px;font-size:12px;color:#7a2a1f;margin-bottom:8px">No se pudieron leer algunas notas: ${ngEsc(N.errores.join(' · '))}</div>`;
+  if(N.errorCierres) h += `<div style="background:#fff8e6;border-left:4px solid #c9a227;padding:8px 12px;border-radius:4px;font-size:12px;color:#6b5310;margin-bottom:8px">No se pudo leer la Calificación Final (vista v_cierres_periodo): ${ngEsc(N.errorCierres.message || N.errorCierres)}. Hay que darle permiso de lectura en Supabase (SQL notas_otras_apps.sql).</div>`;
+  return h;
+}
+// Tabla completa de un alumno: materia × P1, P2, CF, Anual (+ Int./Acred./Estado si hay) + notas cargadas
+function ngTablaAlumno(N, alId, grado, materiasBase){
+  const mats = [...new Set([...(materiasBase || []), ...ngMateriasAlumno(N, alId, grado)])];
+  const filas = mats.map(m => ({
+    m, p1: ngPromPer(N, alId, m, grado, 'Primer Período'), p2: ngPromPer(N, alId, m, grado, 'Segundo Período'),
+    cf: ngPromPer(N, alId, m, grado, 'Calificación Final'), an: ngAnual(N, alId, m, grado),
+    it: ngPromPer(N, alId, m, grado, 'Intensificación'), ac: ngPromPer(N, alId, m, grado, 'Acreditación'),
+    es: ngEstado(N, alId, m, grado), n: ngNotasAlumno(N, alId, m, grado).length
+  })).filter(f => f.n || f.p1 !== null || f.p2 !== null || f.cf !== null || f.ac !== null || f.es);
+  if(!filas.length) return ngAvisoErrores(N) + '<p style="color:#8a96a0;font-style:italic;font-size:12px">Todavía no hay notas cargadas en el Asistente GEI para este alumno.</p>';
+  const hayInt = filas.some(f => f.it !== null), hayAc = filas.some(f => f.ac !== null), hayEs = filas.some(f => f.es);
+  const th = t => `<th style="text-align:center;padding:6px 4px;font-size:11px;white-space:nowrap">${t}</th>`;
+  let h = ngAvisoErrores(N) + '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr style="background:#eef2f6">'
+    + '<th style="text-align:left;padding:6px">Materia</th>' + th('1° P') + th('2° P') + th('Final') + th('Anual')
+    + (hayInt ? th('Intensif.') : '') + (hayAc ? th('Acredit.') : '') + (hayEs ? th('Estado') : '')
+    + '<th style="text-align:left;padding:6px">Notas cargadas</th></tr></thead><tbody>';
+  const td = x => `<td style="text-align:center;padding:5px 4px">${x}</td>`;
+  filas.forEach(f => {
+    h += `<tr style="border-top:1px solid #e3e8ee"><td style="padding:5px 6px"><strong>${ngEsc(f.m)}</strong></td>`
+      + td(ngBadge(f.p1)) + td(ngBadge(f.p2)) + td(ngBadge(f.cf)) + td(ngBadge(f.an))
+      + (hayInt ? td(ngBadge(f.it)) : '') + (hayAc ? td(ngBadge(f.ac)) : '') + (hayEs ? td(`<span style="font-size:11px">${ngEsc(f.es || '—')}</span>`) : '')
+      + `<td style="padding:5px 6px;line-height:1.9">${ngChipsNotas(N, alId, f.m, grado)}</td></tr>`;
+  });
+  const g = k => ngProm(filas.map(f => f[k]));
+  h += `<tr style="border-top:2px solid #c8d1da;background:#f5f8fa;font-weight:700"><td style="padding:5px 6px">PROMEDIO GENERAL</td>`
+    + td(ngBadge(g('p1'))) + td(ngBadge(g('p2'))) + td(ngBadge(g('cf'))) + td(ngBadge(g('an')))
+    + (hayInt ? td('') : '') + (hayAc ? td('') : '') + (hayEs ? td('') : '') + '<td></td></tr>';
+  h += '</tbody></table></div><p style="font-size:11px;color:#8a96a0;margin-top:6px">Mismo cálculo que el Asistente GEI: período = promedio por Aprendizaje Base; Final y Acreditación desde el cierre oficial; Anual = promedio de 1° P, 2° P y Final. Pasá el mouse sobre cada nota para ver la evaluación. A = ausente.</p>';
+  return h;
 }
 
 // === Acciones ===
